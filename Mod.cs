@@ -4,6 +4,7 @@ using Colossal.UI;
 using Game;
 using Game.Modding;
 using Game.SceneFlow;
+using System;
 using System.IO;
 
 namespace LightHeavyIndustry
@@ -16,6 +17,7 @@ namespace LightHeavyIndustry
 
         internal static Setting Settings;
         private Setting m_Setting;
+        private string m_UiPath;
 
         // CRITICAL: This is the hostname for the coui:// protocol
         public const string HostName = "lightheavyindustry";
@@ -37,11 +39,12 @@ namespace LightHeavyIndustry
                     try
                     {
                         UIManager.defaultUISystem.AddHostLocation(HostName, uiPath);
+                        m_UiPath = uiPath;
                         log.Info($"UI resources registered at coui://{HostName}/");
                     }
-                    catch (System.Exception ex)
+                    catch (Exception ex)
                     {
-                        log.Error($"Failed to register UI resources: {ex.Message}");
+                        log.Error(ex, "Failed to register UI resources");
                     }
                 }
                 else
@@ -58,13 +61,9 @@ namespace LightHeavyIndustry
             GameManager.instance.localizationManager.AddSource("en-US", new LocaleEN(m_Setting));
             AssetDatabase.global.LoadSettings(nameof(LightHeavyIndustry), m_Setting, new Setting(this));
 
-            // Register the zoning system (creates zones and applies economic modifiers)
+            // Register the zoning system (creates zones, clones buildings, applies native zone economics)
             log.Info("Registering LightHeavyIndustryZoningSystem...");
             updateSystem.UpdateBefore<LightHeavyIndustry.Systems.LightHeavyIndustryZoningSystem, Game.Prefabs.PrefabSystem>(SystemUpdatePhase.MainLoop);
-
-            // Register the building processor system (tracks completed buildings)
-            log.Info("Registering LightIndustryBuildingProcessorSystem...");
-            updateSystem.UpdateAt<LightHeavyIndustry.Systems.LightIndustryBuildingProcessorSystem>(SystemUpdatePhase.GameSimulation);
 
             // Register the zone conversion system (for safe uninstall)
             log.Info("Registering ZoneConversionSystem...");
@@ -76,6 +75,19 @@ namespace LightHeavyIndustry
         public void OnDispose()
         {
             log.Info(nameof(OnDispose));
+            if (!string.IsNullOrEmpty(m_UiPath))
+            {
+                try
+                {
+                    UIManager.defaultUISystem?.RemoveHostLocation(HostName, m_UiPath);
+                }
+                catch (Exception ex)
+                {
+                    log.Warn($"Failed to remove UI host location: {ex.Message}");
+                }
+                m_UiPath = null;
+            }
+
             if (m_Setting != null)
             {
                 m_Setting.UnregisterInOptionsUI();

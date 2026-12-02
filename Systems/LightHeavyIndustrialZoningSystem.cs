@@ -1,83 +1,131 @@
-﻿/*
-
-        // Probability that reduced decorations will be KEPT (not removed)
-        private const float LIGHT_DECORATION_PROBABILITY = 0.3f;
-
-        // List of decorations that should appear with REDUCED PROBABILITY
-        private static readonly HashSet<string> ReducedProbabilityDecorations = new(StringComparer.OrdinalIgnoreCase)
-        {
-            "IndustrialManufacturingDecoration01_1x1 Agriculture",
-            "IndustrialManufacturingDecoration01_1x3 Agriculture",
-            "IndustrialManufacturingDecoration01_2x2 Agriculture",
-            "IndustrialManufacturingDecoration01_2x4 Agriculture",
-            "IndustrialManufacturingDecoration02_1x1 Forestry",
-            "IndustrialManufacturingDecoration02_1x3 Forestry",
-            "IndustrialManufacturingDecoration02_2x2 Forestry",
-            "IndustrialManufacturingDecoration02_2x4 Forestru",
-            "IndustrialManufacturingDecoration03_1x1 Oil",
-            "IndustrialManufacturingDecoration03_1x3 Oil",
-            "IndustrialManufacturingDecoration03_2x4 Oil",
-            "IndustrialManufacturingDecoration04_1x1 Ore",
-            "IndustrialManufacturingDecoration04_1x3 Ore",
-            "IndustrialManufacturingDecoration05_1x1 Aquaculture",
-            "IndustrialManufacturingDecoration05_1x3 Aquaculture",
-            "IndustrialManufacturingDecoration05_2x2 Aquaculture",
-            "IndustrialManufacturingDecoration05_2x4 Aquaculture",
-            "IndustrialManufacturingDecorationRandom01_1x1",
-            "IndustrialManufacturingDecorationRandom01_1x3",
-        };
-
-        // Hardcoded blacklist of building prefabs that shouldn't appear in Light Industry
-        private static readonly HashSet<string> HardcodedLightBlacklist = new()
-        {
-            "LightIndustrial_IndustrialStorageOre01_L1_6x6",
-            "LightIndustrial_IndustrialStorageOre01_L2_6x6",
-            "LightIndustrial_IndustrialStorageOre01_L3_6x6",
-            "LightIndustrial_IndustrialStorageOre01_L4_6x6",
-            "LightIndustrial_IndustrialStorageOre01_L5_6x6"
-        };
-*/
-
-using Colossal.Logging;
-using Game;
+﻿using Game;
+using Game.Common;
+using Game.Economy;
 using Game.Prefabs;
 using Game.SceneFlow;
-using Game.Economy;
-using Game.Companies;
+using Game.Zones;
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Reflection;
+using Unity.Collections;
 using Unity.Entities;
 using UnityEngine;
 
 namespace LightHeavyIndustry.Systems
 {
+    public enum ZoneKind
+    {
+        Light,
+        Heavy,
+        Warehouse
+    }
+
     /// <summary>
-    /// Creates Light Industry, Heavy Industry, and Warehouse zone types
-    /// Light = no chimneys/smoke, minimal pollution, lower profit
-    /// Heavy = exact same as vanilla Industrial Manufacturing
-    /// Warehouse = storage-only buildings for both Light and Heavy products
+    /// Creates Light Industry, Heavy Industry, and Warehouse zone types and reactively clones
+    /// vanilla, DLC, Region Pack, and custom industrial building prefabs into them.
     /// </summary>
     public partial class LightHeavyIndustryZoningSystem : GameSystemBase
     {
+        private const string VanillaIndustrialZoneName = "Industrial Manufacturing";
+        public const string LightZoneName = "LightIndustrialManufacturing";
+        public const string HeavyZoneName = "HeavyIndustrialManufacturing";
+        public const string WarehouseZoneName = "WarehouseIndustrial";
+
+        public const string LightBuildingPrefix = "LightIndustrial_";
+        public const string HeavyBuildingPrefix = "HeavyIndustrial_";
+        public const string WarehouseBuildingPrefix = "WarehouseIndustrial_";
+
         private PrefabSystem _prefabSystem;
-        private List<PrefabBase> _allPrefabs;
+        private EntityQuery _zoneQuery;
+        private EntityQuery _spawnableBuildingQuery;
 
         private ZonePrefab _vanillaIndustrialZone;
         private ZonePrefab _lightIndustryZone;
         private ZonePrefab _heavyIndustryZone;
         private ZonePrefab _warehouseZone;
 
-        // List of sub-object names to ALWAYS remove from Light Industry prefabs
+        private bool _zonesCreated;
+        private bool _settingsRegistered;
+        private int _lastObservedBuildingCount = -1;
+
+        private readonly HashSet<BuildingPrefab> _processedSourceBuildings = new();
+        private readonly List<BuildingPrefab> _allDiscoveredSourceBuildings = new();
+
+        private static readonly ResourceInEditor[] LightManufacturedResources =
+        {
+            ResourceInEditor.ConvenienceFood,
+            ResourceInEditor.Food,
+            ResourceInEditor.Furniture,
+            ResourceInEditor.Paper,
+            ResourceInEditor.Electronics,
+            ResourceInEditor.Machinery,
+            ResourceInEditor.Pharmaceuticals,
+            ResourceInEditor.Beverages,
+            ResourceInEditor.Textiles,
+            ResourceInEditor.Timber
+        };
+
+        private static readonly ResourceInEditor[] LightStoredResources =
+        {
+            ResourceInEditor.ConvenienceFood,
+            ResourceInEditor.Food,
+            ResourceInEditor.Furniture,
+            ResourceInEditor.Paper,
+            ResourceInEditor.Electronics,
+            ResourceInEditor.Machinery,
+            ResourceInEditor.Pharmaceuticals,
+            ResourceInEditor.Beverages,
+            ResourceInEditor.Textiles,
+            ResourceInEditor.Timber,
+            ResourceInEditor.Vehicles,
+            ResourceInEditor.Wood,
+            ResourceInEditor.Grain,
+            ResourceInEditor.Livestock,
+            ResourceInEditor.Fish,
+            ResourceInEditor.Vegetables,
+            ResourceInEditor.Cotton
+        };
+
+        private static readonly ResourceInEditor[] HeavyManufacturedResources =
+        {
+            ResourceInEditor.Metals,
+            ResourceInEditor.Petrochemicals,
+            ResourceInEditor.Steel,
+            ResourceInEditor.Minerals,
+            ResourceInEditor.Chemicals,
+            ResourceInEditor.Plastics,
+            ResourceInEditor.Concrete,
+            ResourceInEditor.Vehicles
+        };
+
+        private static readonly ResourceInEditor[] HeavyStoredResources =
+        {
+            ResourceInEditor.Metals,
+            ResourceInEditor.Petrochemicals,
+            ResourceInEditor.Steel,
+            ResourceInEditor.Minerals,
+            ResourceInEditor.Chemicals,
+            ResourceInEditor.Plastics,
+            ResourceInEditor.Concrete,
+            ResourceInEditor.Oil,
+            ResourceInEditor.Ore,
+            ResourceInEditor.Coal,
+            ResourceInEditor.Stone
+        };
+
+        private static readonly ResourceInEditor[] WarehouseStoredResources =
+            LightStoredResources.Concat(HeavyStoredResources).Distinct().ToArray();
+
+        private static readonly HashSet<ResourceInEditor> LightManufacturedSet = new(LightManufacturedResources);
+        private static readonly HashSet<ResourceInEditor> HeavyManufacturedSet = new(HeavyManufacturedResources);
+        private static readonly HashSet<ResourceInEditor> LightStoredSet = new(LightStoredResources);
+        private static readonly HashSet<ResourceInEditor> HeavyStoredSet = new(HeavyStoredResources);
+
         private static readonly HashSet<string> EffectNamesToRemove = new(StringComparer.OrdinalIgnoreCase)
         {
-            // VFX Effects
             "FireBigVFX", "FireEmbersVFX", "FireMediumVFX", "FireMovingMediumVFX",
             "FireSmallVFX", "FireTinyVFX", "GasFlareFIreVFX", "SmokeFromFireVFX",
             "WaterVaporFactoryBig", "WaterVaporFactorySmallVFX", "WaterVaporHugeVFX",
-            
-            // Chimney Props
             "IndustrialChimneyLarge01 Agriculture", "IndustrialChimneyLarge02 Forestry",
             "IndustrialChimneyLarge03 Oil", "IndustrialChimneyLarge04 Ore",
             "IndustrialChimneyLargeRandom01",
@@ -87,22 +135,16 @@ namespace LightHeavyIndustry.Systems
             "IndustrialChimneySmall01 Agriculture", "IndustrialChimneySmall02 Forestry",
             "IndustrialChimneySmall03 Oil", "IndustrialChimneySmall04 Ore",
             "IndustrialChimneySmallRandom01",
-            
-            // Decoration Props
             "IndustrialManufacturingDecoration03_2x2 Oil",
             "IndustrialManufacturingDecoration04_2x2 Ore",
             "IndustrialManufacturingDecoration04_2x4 Ore",
             "IndustrialManufacturingDecorationRandom01_2x2",
             "IndustrialManufacturingDecorationRandom01_2x4",
-            
-            // Warning Lights
             "WarningLight01", "WarningLight02", "WarningLightRandom01"
         };
 
-        // Probability that reduced decorations will be KEPT (not removed)
         private const float LIGHT_DECORATION_PROBABILITY = 0.1f;
 
-        // List of decorations that should appear with REDUCED PROBABILITY
         private static readonly HashSet<string> ReducedProbabilityDecorations = new(StringComparer.OrdinalIgnoreCase)
         {
             "IndustrialManufacturingDecoration01_1x1 Agriculture",
@@ -123,26 +165,21 @@ namespace LightHeavyIndustry.Systems
             "IndustrialManufacturingDecoration05_2x2 Aquaculture",
             "IndustrialManufacturingDecoration05_2x4 Aquaculture",
             "IndustrialManufacturingDecorationRandom01_1x1",
-            "IndustrialManufacturingDecorationRandom01_1x3",
+            "IndustrialManufacturingDecorationRandom01_1x3"
         };
 
-        // Hardcoded blacklist of building prefabs that shouldn't appear in Light Industry
-        private static readonly HashSet<string> HardcodedLightBlacklist = new()
+        // Unprefixed source prefab names excluded from Light Industry
+        private static readonly HashSet<string> HardcodedLightBlacklist = new(StringComparer.OrdinalIgnoreCase)
         {
-            "LightIndustrial_IndustrialStorageOre01_L1_6x6",
-            "LightIndustrial_IndustrialStorageOre01_L2_6x6",
-            "LightIndustrial_IndustrialStorageOre01_L3_6x6",
-            "LightIndustrial_IndustrialStorageOre01_L4_6x6",
-            "LightIndustrial_IndustrialStorageOre01_L5_6x6"
+            "IndustrialStorageOre01_L1_6x6",
+            "IndustrialStorageOre01_L2_6x6",
+            "IndustrialStorageOre01_L3_6x6",
+            "IndustrialStorageOre01_L4_6x6",
+            "IndustrialStorageOre01_L5_6x6"
         };
 
-        // Hardcoded blacklist for Heavy Industry
-        private static readonly HashSet<string> HardcodedHeavyBlacklist = new()
-        {
-            // Add building names here from CS2 Asset Editor if needed
-        };
-
-        private bool _zonesCreated = false;
+        private static readonly HashSet<string> HardcodedHeavyBlacklist = new(StringComparer.OrdinalIgnoreCase);
+        private static readonly HashSet<string> HardcodedWarehouseBlacklist = new(StringComparer.OrdinalIgnoreCase);
 
         protected override void OnCreate()
         {
@@ -150,396 +187,305 @@ namespace LightHeavyIndustry.Systems
 
             _prefabSystem = World.GetOrCreateSystemManaged<PrefabSystem>();
 
-            // Access the internal m_Prefabs list using reflection
-            var prefabsField = typeof(PrefabSystem).GetField("m_Prefabs",
-                BindingFlags.NonPublic | BindingFlags.Instance);
-
-            if (prefabsField == null)
+            _zoneQuery = GetEntityQuery(new EntityQueryDesc
             {
-                Mod.log.Error("Could not access m_Prefabs field in PrefabSystem!");
-                return;
-            }
+                All = new[]
+                {
+                    ComponentType.ReadOnly<PrefabData>(),
+                    ComponentType.ReadOnly<ZoneData>()
+                },
+                None = new[] { ComponentType.ReadOnly<Deleted>() }
+            });
 
-            _allPrefabs = prefabsField.GetValue(_prefabSystem) as List<PrefabBase>;
-
-            if (_allPrefabs == null)
+            _spawnableBuildingQuery = GetEntityQuery(new EntityQueryDesc
             {
-                Mod.log.Error("m_Prefabs is null!");
-                return;
-            }
+                All = new[]
+                {
+                    ComponentType.ReadOnly<PrefabData>(),
+                    ComponentType.ReadOnly<SpawnableBuildingData>()
+                },
+                None = new[] { ComponentType.ReadOnly<Deleted>() }
+            });
 
-            Mod.log.Info("LightHeavyIndustryZoningSystem created successfully");
-
-            // Populate dropdown lists immediately so they're ready when settings UI loads
             PopulateDropdownsWithPlaceholder();
+            Mod.log.Info("LightHeavyIndustryZoningSystem created (reactive ECS discovery mode)");
         }
 
-        /// <summary>
-        /// Populate dropdowns with a placeholder message until buildings are loaded
-        /// </summary>
         private void PopulateDropdownsWithPlaceholder()
         {
             Setting.AvailableLightBuildingNames.Clear();
             Setting.AvailableHeavyBuildingNames.Clear();
+            Setting.AvailableWarehouseBuildingNames.Clear();
 
-            // This will make the dropdowns show "Loading..." until OnUpdate() runs
             Setting.AvailableLightBuildingNames.Add("LoadingPlaceholder");
             Setting.AvailableHeavyBuildingNames.Add("LoadingPlaceholder");
-
-            Mod.log.Info("Dropdown placeholders set - will populate with real buildings in OnUpdate()");
+            Setting.AvailableWarehouseBuildingNames.Add("LoadingPlaceholder");
         }
 
         protected override void OnUpdate()
         {
-            // Only create zones once
-            if (_zonesCreated) return;
-
             try
             {
-                Mod.log.Info("=== Creating Light/Heavy/Warehouse Industry Zones ===");
-
-                // Find the vanilla Industrial Manufacturing zone
-                _vanillaIndustrialZone = _allPrefabs
-                    .OfType<ZonePrefab>()
-                    .FirstOrDefault(z => z.name == "Industrial Manufacturing");
-
-                if (_vanillaIndustrialZone == null)
+                if (!_zonesCreated)
                 {
-                    Mod.log.Error("Could not find vanilla 'Industrial Manufacturing' zone!");
-                    return;
+                    if (!TryInitializeCustomZones())
+                        return;
                 }
 
-                Mod.log.Info($"Found vanilla zone: {_vanillaIndustrialZone.name}");
-
-                // Get all buildings that can spawn in industrial zones
-                var industrialBuildings = _allPrefabs
-                    .OfType<BuildingPrefab>()
-                    .Where(b => b.components.OfType<SpawnableBuilding>()
-                        .Any(c => c.m_ZoneType == _vanillaIndustrialZone))
-                    .ToArray();
-
-                Mod.log.Info($"Found {industrialBuildings.Length} industrial buildings");
-
-                // Separate warehouses from manufacturing buildings based on building TYPE
-                var warehouseBuildings = industrialBuildings
-                    .Where(b => IsWarehouseTypeBuilding(b))
-                    .ToArray();
-
-                var manufacturingBuildings = industrialBuildings
-                    .Where(b => !IsWarehouseTypeBuilding(b))
-                    .ToArray();
-
-                Mod.log.Info($"  - {manufacturingBuildings.Length} manufacturing-type buildings");
-                Mod.log.Info($"  - {warehouseBuildings.Length} warehouse-type buildings");
-
-                // Populate dropdown lists for settings UI
-                PopulateSettingsDropdowns(industrialBuildings);
-
-                // Create Light Industry zone (vanilla yellow color)
-                _lightIndustryZone = CreateLightIndustryZone(_vanillaIndustrialZone);
-                if (_lightIndustryZone != null)
+                int currentBuildingCount = _spawnableBuildingQuery.CalculateEntityCount();
+                if (currentBuildingCount != _lastObservedBuildingCount)
                 {
-                    _prefabSystem.AddPrefab(_lightIndustryZone);
-                    Mod.log.Info($"Created Light Industry zone: {_lightIndustryZone.name}");
-
-                    // Clone buildings for Light Industry (manufacturing only if warehouse zone enabled)
-                    var buildingsToClone = Mod.Settings.EnableWarehouseZone ? manufacturingBuildings : industrialBuildings;
-                    var lightBuildings = CloneBuildingsForZone(
-                        buildingsToClone,
-                        _lightIndustryZone,
-                        "LightIndustrial",
-                        isLightIndustry: true,
-                        removeChimneys: true);
-
-                    foreach (var building in lightBuildings)
-                    {
-                        _prefabSystem.AddPrefab(building);
-                    }
-
-                    Mod.log.Info($"Cloned {lightBuildings.Count} buildings for Light Industrial Manufacturing");
-
-                    // NOW apply economic modifiers after buildings are added to the system
-                    ApplyEconomicModifiersToZone(lightBuildings, isLightIndustry: true);
+                    _lastObservedBuildingCount = currentBuildingCount;
+                    ProcessNewlyLoadedIndustrialBuildings();
                 }
-
-                // Create Heavy Industry zone (bright orange)
-                _heavyIndustryZone = CreateHeavyIndustryZone(_vanillaIndustrialZone);
-                if (_heavyIndustryZone != null)
-                {
-                    _prefabSystem.AddPrefab(_heavyIndustryZone);
-                    Mod.log.Info($"Created Heavy Industry zone: {_heavyIndustryZone.name}");
-
-                    // Clone buildings for Heavy Industry (manufacturing only if warehouse zone enabled)
-                    var buildingsToClone = Mod.Settings.EnableWarehouseZone ? manufacturingBuildings : industrialBuildings;
-                    var heavyBuildings = CloneBuildingsForZone(
-                        buildingsToClone,
-                        _heavyIndustryZone,
-                        "HeavyIndustrial",
-                        isLightIndustry: false,
-                        removeChimneys: false);
-
-
-                    foreach (var building in heavyBuildings)
-                    {
-                        _prefabSystem.AddPrefab(building);
-                    }
-
-                    Mod.log.Info($"Cloned {heavyBuildings.Count} buildings for Heavy Industrial Manufacturing");
-
-                    // NOW apply economic modifiers after buildings are added to the system
-                    ApplyEconomicModifiersToZone(heavyBuildings, isLightIndustry: false);
-                }
-
-                // Create Warehouse zone (greenish-yellow) if enabled
-                if (Mod.Settings.EnableWarehouseZone)
-                {
-                    _warehouseZone = CreateWarehouseZone(_vanillaIndustrialZone);
-                    if (_warehouseZone != null)
-                    {
-                        _prefabSystem.AddPrefab(_warehouseZone);
-                        Mod.log.Info($"Created Warehouse zone: {_warehouseZone.name}");
-
-                        // Clone warehouse-type buildings only
-                        var warehousePrefabs = CloneBuildingsForZone(
-                            warehouseBuildings,
-                            _warehouseZone,
-                            "WarehouseIndustrial",
-                            isLightIndustry: true, // Use light industry settings for warehouses
-                            removeChimneys: true);
-
-                        foreach (var building in warehousePrefabs)
-                        {
-                            _prefabSystem.AddPrefab(building);
-                        }
-
-                        Mod.log.Info($"Cloned {warehousePrefabs.Count} buildings for Warehouse zone");
-
-                        // Apply economic modifiers
-                        ApplyEconomicModifiersToZone(warehousePrefabs, isLightIndustry: true);
-                    }
-                }
-                else
-                {
-                    Mod.log.Info("Warehouse zone disabled - warehouses will spawn in Light/Heavy zones");
-                }
-
-                _zonesCreated = true;
-
-                // Register UI labels for the zones
-                RegisterZoneLabels();
-
-                // Log economic summary
-                LogEconomicSummary();
-
-                Mod.log.Info("=== Zone Creation Complete ===");
             }
             catch (Exception ex)
             {
-                Mod.log.Error(ex, "Failed to create zones");
+                Mod.log.Error(ex, "Error in LightHeavyIndustryZoningSystem.OnUpdate");
             }
         }
 
-
-
-        /// <summary>
-        /// Check if a building is a WAREHOUSE TYPE (storage-only) vs MANUFACTURING TYPE (produces goods)
-        /// Warehouse buildings have storage capacity but NO manufacturing capability
-        /// Based on BuildingProperties: if it has AllowedStored but NOT AllowedManufactured, it's a warehouse
-        /// </summary>
-        private bool IsWarehouseTypeBuilding(BuildingPrefab building)
+        private bool TryInitializeCustomZones()
         {
-            var buildingProps = building.GetComponent<BuildingProperties>();
-            if (buildingProps == null)
+            using var zoneEntities = _zoneQuery.ToEntityArray(Allocator.Temp);
+            if (zoneEntities.Length == 0)
+                return false;
+
+            var discoveredIndustrialZones = new List<string>();
+            foreach (var entity in zoneEntities)
             {
-                return false; // No properties = assume manufacturing
+                if (_prefabSystem.TryGetPrefab<ZonePrefab>(entity, out var zone))
+                {
+                    if (zone.m_AreaType == AreaType.Industrial && !zone.m_Office)
+                    {
+                        discoveredIndustrialZones.Add(zone.name);
+                    }
+
+                    if (zone.name == VanillaIndustrialZoneName)
+                    {
+                        _vanillaIndustrialZone = zone;
+                    }
+                }
             }
 
-            // Check what the building can do based on its properties
+            if (_vanillaIndustrialZone == null)
+                return false;
+
+            Mod.log.Info($"=== Initializing Industry Zoning Expanded (CS2 1.7+) ===");
+            Mod.log.Info($"Discovered industrial ZonePrefabs ({discoveredIndustrialZones.Count}): {string.Join(", ", discoveredIndustrialZones)}");
+
+            _lightIndustryZone = CreateCustomZone(
+                _vanillaIndustrialZone,
+                LightZoneName,
+                edgeColor: null,
+                applyLightPollution: true,
+                allowedManufactured: LightManufacturedResources,
+                allowedStored: Mod.Settings.EnableWarehouseZone ? Array.Empty<ResourceInEditor>() : LightStoredResources,
+                spaceMultiplierScale: EconomicConstants.LIGHT_PRODUCTION_MULTIPLIER,
+                electricityMult: EconomicConstants.LIGHT_ELECTRICITY_MULTIPLIER,
+                waterMult: EconomicConstants.LIGHT_WATER_MULTIPLIER,
+                garbageMult: EconomicConstants.LIGHT_GARBAGE_MULTIPLIER,
+                upkeepMult: EconomicConstants.LIGHT_UPKEEP_MULTIPLIER,
+                iconName: "LightIndustry.svg");
+
+            if (_lightIndustryZone != null)
+            {
+                _prefabSystem.AddPrefab(_lightIndustryZone);
+                Mod.log.Info($"Registered zone: {_lightIndustryZone.name}");
+            }
+
+            _heavyIndustryZone = CreateCustomZone(
+                _vanillaIndustrialZone,
+                HeavyZoneName,
+                edgeColor: new Color(1.0f, 0.5f, 0.0f),
+                applyLightPollution: false,
+                allowedManufactured: HeavyManufacturedResources,
+                allowedStored: Mod.Settings.EnableWarehouseZone ? Array.Empty<ResourceInEditor>() : HeavyStoredResources,
+                spaceMultiplierScale: EconomicConstants.HEAVY_PRODUCTION_MULTIPLIER,
+                electricityMult: EconomicConstants.HEAVY_ELECTRICITY_MULTIPLIER,
+                waterMult: EconomicConstants.HEAVY_WATER_MULTIPLIER,
+                garbageMult: EconomicConstants.HEAVY_GARBAGE_MULTIPLIER,
+                upkeepMult: EconomicConstants.HEAVY_UPKEEP_MULTIPLIER,
+                iconName: "HeavyIndustry.svg");
+
+            if (_heavyIndustryZone != null)
+            {
+                _prefabSystem.AddPrefab(_heavyIndustryZone);
+                Mod.log.Info($"Registered zone: {_heavyIndustryZone.name}");
+            }
+
+            if (Mod.Settings.EnableWarehouseZone)
+            {
+                _warehouseZone = CreateCustomZone(
+                    _vanillaIndustrialZone,
+                    WarehouseZoneName,
+                    edgeColor: new Color(0.65f, 0.75f, 0.0f),
+                    applyLightPollution: true,
+                    allowedManufactured: Array.Empty<ResourceInEditor>(),
+                    allowedStored: WarehouseStoredResources,
+                    spaceMultiplierScale: 1.0f,
+                    electricityMult: EconomicConstants.LIGHT_ELECTRICITY_MULTIPLIER,
+                    waterMult: EconomicConstants.LIGHT_WATER_MULTIPLIER,
+                    garbageMult: EconomicConstants.LIGHT_GARBAGE_MULTIPLIER,
+                    upkeepMult: EconomicConstants.LIGHT_UPKEEP_MULTIPLIER,
+                    iconName: "Warehouses.svg");
+
+                if (_warehouseZone != null)
+                {
+                    _prefabSystem.AddPrefab(_warehouseZone);
+                    Mod.log.Info($"Registered zone: {_warehouseZone.name}");
+                }
+            }
+            else
+            {
+                Mod.log.Info("Warehouse zone disabled - warehouses will spawn in Light/Heavy zones");
+            }
+
+            _zonesCreated = true;
+            RegisterZoneLabels();
+            LogEconomicSummary();
+            return true;
+        }
+
+        private void ProcessNewlyLoadedIndustrialBuildings()
+        {
+            using var buildingEntities = _spawnableBuildingQuery.ToEntityArray(Allocator.Temp);
+            var newSourceBuildings = new List<BuildingPrefab>();
+
+            foreach (var entity in buildingEntities)
+            {
+                if (!_prefabSystem.TryGetPrefab<BuildingPrefab>(entity, out var building))
+                    continue;
+
+                if (_processedSourceBuildings.Contains(building))
+                    continue;
+
+                if (building.name.StartsWith(LightBuildingPrefix, StringComparison.Ordinal) ||
+                    building.name.StartsWith(HeavyBuildingPrefix, StringComparison.Ordinal) ||
+                    building.name.StartsWith(WarehouseBuildingPrefix, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                if (!building.TryGet<SpawnableBuilding>(out var spawnable) || spawnable.m_ZoneType != _vanillaIndustrialZone)
+                    continue;
+
+                _processedSourceBuildings.Add(building);
+                _allDiscoveredSourceBuildings.Add(building);
+                newSourceBuildings.Add(building);
+            }
+
+            if (newSourceBuildings.Count == 0)
+                return;
+
+            var warehouses = newSourceBuildings.Where(IsWarehouseTypeBuilding).ToArray();
+            var manufacturing = newSourceBuildings.Where(b => !IsWarehouseTypeBuilding(b)).ToArray();
+
+            int packAssetCount = newSourceBuildings.Count(b => b.Has<AssetPackItem>() || b.Has<ThemeObject>());
+            Mod.log.Info($"Discovered {newSourceBuildings.Count} industrial source buildings ({manufacturing.Length} manufacturing, {warehouses.Length} warehouse, {packAssetCount} with AssetPack/Theme metadata)");
+
+            var lightSource = Mod.Settings.EnableWarehouseZone ? manufacturing : newSourceBuildings.ToArray();
+            var heavySource = Mod.Settings.EnableWarehouseZone ? manufacturing : newSourceBuildings.ToArray();
+
+            if (_lightIndustryZone != null)
+            {
+                var lightClones = CloneBuildingsForZone(lightSource, _lightIndustryZone, ZoneKind.Light, LightBuildingPrefix, removeChimneys: true);
+                RegisterClonedBuildings(lightClones, "Light");
+            }
+
+            if (_heavyIndustryZone != null)
+            {
+                var heavyClones = CloneBuildingsForZone(heavySource, _heavyIndustryZone, ZoneKind.Heavy, HeavyBuildingPrefix, removeChimneys: false);
+                RegisterClonedBuildings(heavyClones, "Heavy");
+            }
+
+            if (Mod.Settings.EnableWarehouseZone && _warehouseZone != null)
+            {
+                var warehouseClones = CloneBuildingsForZone(warehouses, _warehouseZone, ZoneKind.Warehouse, WarehouseBuildingPrefix, removeChimneys: true);
+                RegisterClonedBuildings(warehouseClones, "Warehouse");
+            }
+
+            PopulateSettingsDropdowns();
+        }
+
+        private void RegisterClonedBuildings(List<BuildingPrefab> buildings, string label)
+        {
+            var levelCounts = new int[6];
+            foreach (var building in buildings)
+            {
+                _prefabSystem.AddPrefab(building);
+                if (building.TryGet<SpawnableBuilding>(out var sb) && sb.m_Level >= 1 && sb.m_Level <= 5)
+                {
+                    levelCounts[sb.m_Level]++;
+                }
+            }
+
+            Mod.log.Info($"Registered {buildings.Count} {label} buildings (L1={levelCounts[1]}, L2={levelCounts[2]}, L3={levelCounts[3]}, L4={levelCounts[4]}, L5={levelCounts[5]})");
+        }
+
+        private static bool IsWarehouseTypeBuilding(BuildingPrefab building)
+        {
+            if (!building.TryGet<BuildingProperties>(out var buildingProps))
+                return false;
+
             bool hasManufactured = buildingProps.m_AllowedManufactured != null && buildingProps.m_AllowedManufactured.Length > 0;
             bool hasStored = buildingProps.m_AllowedStored != null && buildingProps.m_AllowedStored.Length > 0;
 
-            // Warehouse = has storage but NO manufacturing
-            // Manufacturing = has manufacturing capability (may also have storage)
-            if (hasStored && !hasManufactured)
-            {
-                return true; // WAREHOUSE: only stores, doesn't produce
-            }
-
-            return false; // MANUFACTURING: produces goods (even if it also stores them)
+            return hasStored && !hasManufactured;
         }
 
-        private ZonePrefab CreateLightIndustryZone(ZonePrefab sourceZone)
+        private ZonePrefab CreateCustomZone(
+            ZonePrefab sourceZone,
+            string newName,
+            Color? edgeColor,
+            bool applyLightPollution,
+            ResourceInEditor[] allowedManufactured,
+            ResourceInEditor[] allowedStored,
+            float spaceMultiplierScale,
+            float electricityMult,
+            float waterMult,
+            float garbageMult,
+            float upkeepMult,
+            string iconName)
         {
-            var zone = sourceZone.Clone("LightIndustrialManufacturing") as ZonePrefab;
-
-            if (zone == null)
+            if (sourceZone.Clone(newName) is not ZonePrefab zone)
             {
-                Mod.log.Error("Failed to clone zone for Light Industry");
+                Mod.log.Error($"Failed to clone ZonePrefab for {newName}");
                 return null;
             }
 
-            Mod.log.Info($"Light Industrial Manufacturing zone color: {zone.m_Edge} (vanilla yellow)");
+            zone.Remove<ObsoleteIdentifiers>();
 
-            // Set pollution on the ZONE itself
-            var zonePollution = zone.GetComponent<ZonePollution>();
-            if (zonePollution != null)
+            if (edgeColor.HasValue)
+            {
+                zone.m_Edge = edgeColor.Value;
+            }
+
+            if (applyLightPollution && zone.TryGet<ZonePollution>(out var zonePollution))
             {
                 zonePollution.m_AirPollution = PollutionConstants.LIGHT_INDUSTRY_AIR;
                 zonePollution.m_GroundPollution = PollutionConstants.LIGHT_INDUSTRY_GROUND;
                 zonePollution.m_NoisePollution = PollutionConstants.LIGHT_INDUSTRY_NOISE;
-                Mod.log.Info($"Set zone pollution: Air={zonePollution.m_AirPollution}, Ground={zonePollution.m_GroundPollution}, Noise={zonePollution.m_NoisePollution}");
             }
 
-            // Set allowed manufactured goods for Light Industry (consumer goods)
-            var zoneProperties = zone.GetComponent<ZoneProperties>();
-            if (zoneProperties != null)
+            if (zone.TryGet<ZoneProperties>(out var zoneProperties))
             {
-                zoneProperties.m_AllowedManufactured = new ResourceInEditor[]
-                {
-                    ResourceInEditor.ConvenienceFood,
-                    ResourceInEditor.Food,
-                    ResourceInEditor.Furniture,
-                    ResourceInEditor.Paper,
-                    ResourceInEditor.Vehicles,
-                    ResourceInEditor.Electronics,
-                    ResourceInEditor.Machinery,
-                    ResourceInEditor.Pharmaceuticals,
-                    ResourceInEditor.Beverages,
-                    ResourceInEditor.Textiles
-                };
-
-                Mod.log.Info("Light Industry allowed products: Consumer goods only");
+                zoneProperties.m_AllowedManufactured = allowedManufactured;
+                zoneProperties.m_AllowedStored = allowedStored;
+                zoneProperties.m_SpaceMultiplier *= spaceMultiplierScale;
             }
 
-            // Set custom icon
-            var uiObj = zone.GetComponent<UIObject>();
-            if (uiObj != null)
+            if (zone.TryGet<ZoneServiceConsumption>(out var zoneConsumption))
             {
-                uiObj.m_Icon = $"coui://{Mod.HostName}/LightIndustry.svg";
-                Mod.log.Info($"Set Light Industry icon to: {uiObj.m_Icon}");
+                zoneConsumption.m_ElectricityConsumption *= electricityMult;
+                zoneConsumption.m_WaterConsumption *= waterMult;
+                zoneConsumption.m_GarbageAccumulation *= garbageMult;
+                zoneConsumption.m_Upkeep *= upkeepMult;
             }
 
-            return zone;
-        }
-
-        private ZonePrefab CreateHeavyIndustryZone(ZonePrefab sourceZone)
-        {
-            var zone = sourceZone.Clone("HeavyIndustrialManufacturing") as ZonePrefab;
-
-            if (zone == null)
+            if (zone.TryGet<UIObject>(out var uiObj))
             {
-                Mod.log.Error("Failed to clone zone for Heavy Industry");
-                return null;
-            }
-
-            zone.m_Edge = new Color(1.0f, 0.5f, 0.0f);
-            Mod.log.Info($"Heavy Industrial Manufacturing zone color: {zone.m_Edge} (bright orange)");
-
-            // Set allowed manufactured goods for Heavy Industry (industrial materials)
-            var zoneProperties = zone.GetComponent<ZoneProperties>();
-            if (zoneProperties != null)
-            {
-                zoneProperties.m_AllowedManufactured = new ResourceInEditor[]
-                {
-                    ResourceInEditor.Metals,
-                    ResourceInEditor.Petrochemicals,
-                    ResourceInEditor.Steel,
-                    ResourceInEditor.Minerals,
-                    ResourceInEditor.Chemicals,
-                    ResourceInEditor.Plastics,
-                    ResourceInEditor.Concrete
-                };
-
-                Mod.log.Info("Heavy Industry allowed products: Industrial materials only");
-            }
-
-            // Set custom icon
-            var uiObj = zone.GetComponent<UIObject>();
-            if (uiObj != null)
-            {
-                uiObj.m_Icon = $"coui://{Mod.HostName}/HeavyIndustry.svg";
-                Mod.log.Info($"Set Heavy Industry icon to: {uiObj.m_Icon}");
-            }
-
-            return zone;
-        }
-
-        private ZonePrefab CreateWarehouseZone(ZonePrefab sourceZone)
-        {
-            var zone = sourceZone.Clone("WarehouseIndustrial") as ZonePrefab;
-
-            if (zone == null)
-            {
-                Mod.log.Error("Failed to clone zone for Warehouses");
-                return null;
-            }
-
-            // Greenish-yellow color (more green than vanilla yellow)
-            zone.m_Edge = new Color(0.65f, 0.75f, 0.0f);
-            Mod.log.Info($"Warehouse zone color: {zone.m_Edge} (greenish-yellow)");
-
-            // Set pollution on the ZONE itself (same as light industry)
-            var zonePollution = zone.GetComponent<ZonePollution>();
-            if (zonePollution != null)
-            {
-                zonePollution.m_AirPollution = PollutionConstants.LIGHT_INDUSTRY_AIR;
-                zonePollution.m_GroundPollution = PollutionConstants.LIGHT_INDUSTRY_GROUND;
-                zonePollution.m_NoisePollution = PollutionConstants.LIGHT_INDUSTRY_NOISE;
-                Mod.log.Info($"Set warehouse zone pollution: Air={zonePollution.m_AirPollution}, Ground={zonePollution.m_GroundPollution}, Noise={zonePollution.m_NoisePollution}");
-            }
-
-            // Warehouses can store ALL products (both light and heavy)
-            // But CANNOT manufacture anything (empty manufactured array)
-            var zoneProperties = zone.GetComponent<ZoneProperties>();
-            if (zoneProperties != null)
-            {
-                // CRITICAL: Empty manufactured resources = warehouse only!
-                zoneProperties.m_AllowedManufactured = new ResourceInEditor[] { };
-
-                // Can store everything
-                zoneProperties.m_AllowedStored = new ResourceInEditor[]
-                {
-                    // Light Industry products
-                    ResourceInEditor.ConvenienceFood,
-                    ResourceInEditor.Food,
-                    ResourceInEditor.Furniture,
-                    ResourceInEditor.Paper,
-                    ResourceInEditor.Vehicles,
-                    ResourceInEditor.Electronics,
-                    ResourceInEditor.Machinery,
-                    ResourceInEditor.Pharmaceuticals,
-                    ResourceInEditor.Beverages,
-                    ResourceInEditor.Textiles,
-                    // Heavy Industry products
-                    ResourceInEditor.Metals,
-                    ResourceInEditor.Petrochemicals,
-                    ResourceInEditor.Steel,
-                    ResourceInEditor.Minerals,
-                    ResourceInEditor.Chemicals,
-                    ResourceInEditor.Plastics,
-                    ResourceInEditor.Concrete,
-                    // Raw materials
-                    ResourceInEditor.Wood,
-                    ResourceInEditor.Grain,
-                    ResourceInEditor.Livestock,
-                    ResourceInEditor.Fish,
-                    ResourceInEditor.Vegetables,
-                    ResourceInEditor.Cotton,
-                    ResourceInEditor.Oil,
-                    ResourceInEditor.Ore,
-                    ResourceInEditor.Coal,
-                    ResourceInEditor.Stone
-                };
-
-                Mod.log.Info("Warehouse zone: NO manufacturing allowed, ALL storage allowed");
-            }
-
-            // Set custom icon
-            var uiObj = zone.GetComponent<UIObject>();
-            if (uiObj != null)
-            {
-                uiObj.m_Icon = $"coui://{Mod.HostName}/Warehouses.svg";
-                Mod.log.Info($"Set Warehouse icon to: {uiObj.m_Icon}");
+                uiObj.m_Icon = $"coui://{Mod.HostName}/{iconName}";
             }
 
             return zone;
@@ -548,71 +494,74 @@ namespace LightHeavyIndustry.Systems
         private List<BuildingPrefab> CloneBuildingsForZone(
             BuildingPrefab[] sourceBuildings,
             ZonePrefab targetZone,
+            ZoneKind zoneKind,
             string prefix,
-            bool isLightIndustry,
             bool removeChimneys)
         {
             var clonedBuildings = new List<BuildingPrefab>();
             int blacklistedCount = 0;
             int whitelistedCount = 0;
+            int filteredOutCount = 0;
             int totalChimneysRemoved = 0;
-            int filteredByType = 0;
 
-            // Get appropriate blacklist and whitelist
-            var hardcodedBlacklist = isLightIndustry ? HardcodedLightBlacklist : HardcodedHeavyBlacklist;
-            var userBlacklist = isLightIndustry ? Mod.Settings.LightIndustryBlacklist : Mod.Settings.HeavyIndustryBlacklist;
-            var userWhitelist = isLightIndustry ? Mod.Settings.LightIndustryWhitelist : Mod.Settings.HeavyIndustryWhitelist;
+            var hardcodedBlacklist = zoneKind switch
+            {
+                ZoneKind.Light => HardcodedLightBlacklist,
+                ZoneKind.Heavy => HardcodedHeavyBlacklist,
+                ZoneKind.Warehouse => HardcodedWarehouseBlacklist,
+                _ => HardcodedHeavyBlacklist
+            };
 
-            // Combine hardcoded and user blacklists
-            var combinedBlacklist = new HashSet<string>(hardcodedBlacklist);
+            var userBlacklist = zoneKind switch
+            {
+                ZoneKind.Light => Mod.Settings.LightIndustryBlacklist,
+                ZoneKind.Heavy => Mod.Settings.HeavyIndustryBlacklist,
+                ZoneKind.Warehouse => Mod.Settings.WarehouseBlacklist,
+                _ => Mod.Settings.HeavyIndustryBlacklist
+            };
+
+            var userWhitelist = zoneKind switch
+            {
+                ZoneKind.Light => Mod.Settings.LightIndustryWhitelist,
+                ZoneKind.Heavy => Mod.Settings.HeavyIndustryWhitelist,
+                ZoneKind.Warehouse => Mod.Settings.WarehouseWhitelist,
+                _ => Mod.Settings.HeavyIndustryWhitelist
+            };
+
+            var combinedBlacklist = new HashSet<string>(hardcodedBlacklist, StringComparer.OrdinalIgnoreCase);
             foreach (var item in userBlacklist)
             {
                 combinedBlacklist.Add(item);
             }
 
-            // Get zone properties to check if this is a warehouse-only zone
-            var zoneProps = targetZone.GetComponent<ZoneProperties>();
-            bool isWarehouseOnlyZone = zoneProps != null &&
-                                        (zoneProps.m_AllowedManufactured == null || zoneProps.m_AllowedManufactured.Length == 0);
-
             foreach (var sourceBuilding in sourceBuildings)
             {
                 try
                 {
-                    // Check whitelist first - whitelist overrides blacklist
                     bool isWhitelisted = userWhitelist.Contains(sourceBuilding.name);
-
                     if (!isWhitelisted && combinedBlacklist.Contains(sourceBuilding.name))
                     {
                         blacklistedCount++;
                         continue;
                     }
 
-                    // CRITICAL: Filter by building type for warehouse zones
-                    var buildingProps = sourceBuilding.GetComponent<BuildingProperties>();
-                    if (buildingProps != null)
+                    bool isWarehouseBuilding = IsWarehouseTypeBuilding(sourceBuilding);
+                    if (zoneKind == ZoneKind.Warehouse && !isWarehouseBuilding)
                     {
-                        bool hasManufacturing = buildingProps.m_AllowedManufactured != null && buildingProps.m_AllowedManufactured.Length > 0;
-                        bool hasStorage = buildingProps.m_AllowedStored != null && buildingProps.m_AllowedStored.Length > 0;
+                        filteredOutCount++;
+                        continue;
+                    }
 
-                        if (isWarehouseOnlyZone)
-                        {
-                            // Warehouse zone: ONLY accept storage buildings with NO manufacturing
-                            if (hasManufacturing || !hasStorage)
-                            {
-                                filteredByType++;
-                                continue; // Skip manufacturing buildings
-                            }
-                        }
-                        else
-                        {
-                            // Manufacturing zone: ONLY accept manufacturing buildings
-                            if (!hasManufacturing)
-                            {
-                                filteredByType++;
-                                continue; // Skip warehouse-only buildings
-                            }
-                        }
+                    if (zoneKind != ZoneKind.Warehouse && Mod.Settings.EnableWarehouseZone && isWarehouseBuilding)
+                    {
+                        filteredOutCount++;
+                        continue;
+                    }
+
+                    if (!CanBuildingServeZone(sourceBuilding, zoneKind, isWarehouseBuilding))
+                    {
+                        filteredOutCount++;
+                        continue;
                     }
 
                     if (isWhitelisted)
@@ -620,30 +569,25 @@ namespace LightHeavyIndustry.Systems
                         whitelistedCount++;
                     }
 
-                    var newName = $"{prefix}_{sourceBuilding.name}";
-                    var building = sourceBuilding.Clone(newName) as BuildingPrefab;
-
-                    if (building == null)
+                    var newName = $"{prefix}{sourceBuilding.name}";
+                    if (sourceBuilding.Clone(newName) is not BuildingPrefab building)
                     {
                         Mod.log.Warn($"Failed to clone building: {sourceBuilding.name}");
                         continue;
                     }
 
-                    // Assign to the new zone
-                    var spawnableBuilding = building.GetComponent<SpawnableBuilding>();
-                    if (spawnableBuilding != null)
+                    building.Remove<ObsoleteIdentifiers>();
+
+                    if (building.TryGet<SpawnableBuilding>(out var spawnableBuilding))
                     {
                         spawnableBuilding.m_ZoneType = targetZone;
                     }
 
-                    // Apply BuildingProperties resource filtering (this doesn't need entity)
-                    ApplyBuildingPropertiesFiltering(building, isLightIndustry, isWarehouseOnlyZone);
+                    ApplyBuildingPropertiesFiltering(building, zoneKind, isWarehouseBuilding);
 
-                    // Remove chimneys/smoke from prefab components
                     if (removeChimneys)
                     {
-                        int removed = RemoveChimneysFromPrefabComponents(building);
-                        totalChimneysRemoved += removed;
+                        totalChimneysRemoved += RemoveChimneysFromPrefabComponents(building);
                     }
 
                     clonedBuildings.Add(building);
@@ -654,339 +598,140 @@ namespace LightHeavyIndustry.Systems
                 }
             }
 
-            if (blacklistedCount > 0)
+            if (blacklistedCount > 0 || whitelistedCount > 0 || filteredOutCount > 0 || totalChimneysRemoved > 0)
             {
-                Mod.log.Info($"Excluded {blacklistedCount} blacklisted buildings");
-            }
-
-            if (whitelistedCount > 0)
-            {
-                Mod.log.Info($"Force-included {whitelistedCount} whitelisted buildings");
-            }
-
-            if (filteredByType > 0)
-            {
-                Mod.log.Info($"Filtered out {filteredByType} buildings by type (warehouse vs manufacturing)");
-            }
-
-            if (totalChimneysRemoved > 0)
-            {
-                Mod.log.Info($"Removed {totalChimneysRemoved} chimney/smoke/decoration components from building prefabs");
+                Mod.log.Info($"[{zoneKind}] Cloned={clonedBuildings.Count}, Blacklisted={blacklistedCount}, Whitelisted={whitelistedCount}, Filtered={filteredOutCount}, SubObjectsRemoved={totalChimneysRemoved}");
             }
 
             return clonedBuildings;
         }
 
-        /// <summary>
-        /// Apply BuildingProperties resource filtering (doesn't require entity)
-        /// </summary>
-        private void ApplyBuildingPropertiesFiltering(BuildingPrefab building, bool isLightIndustry, bool isWarehouseOnly = false)
+        private static bool CanBuildingServeZone(BuildingPrefab sourceBuilding, ZoneKind zoneKind, bool isWarehouseBuilding)
         {
-            var buildingProperties = building.GetComponent<BuildingProperties>();
-            if (buildingProperties != null)
+            if (!sourceBuilding.TryGet<BuildingProperties>(out var props))
+                return zoneKind != ZoneKind.Warehouse;
+
+            if (zoneKind == ZoneKind.Warehouse)
+                return isWarehouseBuilding;
+
+            if (isWarehouseBuilding)
             {
-                if (isWarehouseOnly)
-                {
-                    // Warehouse buildings: NO manufacturing, only storage
-                    buildingProperties.m_AllowedManufactured = new ResourceInEditor[] { };
+                if (props.m_AllowedStored == null || props.m_AllowedStored.Length == 0)
+                    return true;
 
-                    // Keep existing storage capabilities (already filtered by zone)
-                    // No changes needed to m_AllowedStored
-                }
-                else if (isLightIndustry)
-                {
-                    // Light Industry: Consumer goods only
-                    buildingProperties.m_AllowedManufactured = new ResourceInEditor[]
-                    {
-                        ResourceInEditor.ConvenienceFood,
-                        ResourceInEditor.Food,
-                        ResourceInEditor.Furniture,
-                        ResourceInEditor.Paper,
-                        ResourceInEditor.Electronics,
-                        ResourceInEditor.Machinery,
-                        ResourceInEditor.Pharmaceuticals,
-                        ResourceInEditor.Beverages,
-                        ResourceInEditor.Textiles
-                    };
+                var zoneStoredSet = zoneKind == ZoneKind.Light ? LightStoredSet : HeavyStoredSet;
+                return props.m_AllowedStored.Any(r => zoneStoredSet.Contains(r));
+            }
 
-                    // Warehouses can store consumer goods + light raw materials
-                    buildingProperties.m_AllowedStored = new ResourceInEditor[]
-                    {
-                        // Manufactured consumer goods
-                        ResourceInEditor.ConvenienceFood,
-                        ResourceInEditor.Food,
-                        ResourceInEditor.Furniture,
-                        ResourceInEditor.Paper,
-                        ResourceInEditor.Electronics,
-                        ResourceInEditor.Machinery,
-                        ResourceInEditor.Pharmaceuticals,
-                        ResourceInEditor.Beverages,
-                        ResourceInEditor.Textiles,
-                        ResourceInEditor.Vehicles,
-                        // Raw materials (agriculture/forestry)
-                        ResourceInEditor.Wood,
-                        ResourceInEditor.Grain,
-                        ResourceInEditor.Livestock,
-                        ResourceInEditor.Fish,
-                        ResourceInEditor.Vegetables,
-                        ResourceInEditor.Cotton
-                    };
-                }
-                else
-                {
-                    // Heavy Industry: Industrial materials only
-                    buildingProperties.m_AllowedManufactured = new ResourceInEditor[]
-                    {
-                        ResourceInEditor.Metals,
-                        ResourceInEditor.Petrochemicals,
-                        ResourceInEditor.Steel,
-                        ResourceInEditor.Minerals,
-                        ResourceInEditor.Chemicals,
-                        ResourceInEditor.Plastics,
-                        ResourceInEditor.Concrete,
-                        ResourceInEditor.Vehicles
-                    };
+            if (props.m_AllowedManufactured == null || props.m_AllowedManufactured.Length == 0)
+                return true;
 
-                    // Warehouses can store industrial materials + heavy raw materials
-                    buildingProperties.m_AllowedStored = new ResourceInEditor[]
-                    {
-                        // Manufactured industrial materials
-                        ResourceInEditor.Metals,
-                        ResourceInEditor.Petrochemicals,
-                        ResourceInEditor.Steel,
-                        ResourceInEditor.Minerals,
-                        ResourceInEditor.Chemicals,
-                        ResourceInEditor.Plastics,
-                        ResourceInEditor.Concrete,
-                        // Raw materials (mining/oil)
-                        ResourceInEditor.Oil,
-                        ResourceInEditor.Ore,
-                        ResourceInEditor.Coal,
-                        ResourceInEditor.Stone
-                    };
+            var zoneMfgSet = zoneKind == ZoneKind.Light ? LightManufacturedSet : HeavyManufacturedSet;
+            return props.m_AllowedManufactured.Any(r => zoneMfgSet.Contains(r));
+        }
+
+        private static void ApplyBuildingPropertiesFiltering(BuildingPrefab building, ZoneKind zoneKind, bool isWarehouseBuilding)
+        {
+            if (!building.TryGet<BuildingProperties>(out var buildingProperties))
+                return;
+
+            if (zoneKind == ZoneKind.Warehouse || isWarehouseBuilding)
+            {
+                // Warehouse buildings: NO manufacturing
+                buildingProperties.m_AllowedManufactured = Array.Empty<ResourceInEditor>();
+
+                if (zoneKind != ZoneKind.Warehouse && buildingProperties.m_AllowedStored != null && buildingProperties.m_AllowedStored.Length > 0)
+                {
+                    var zoneStoredSet = zoneKind == ZoneKind.Light ? LightStoredSet : HeavyStoredSet;
+                    buildingProperties.m_AllowedStored = buildingProperties.m_AllowedStored.Where(r => zoneStoredSet.Contains(r)).ToArray();
                 }
+
+                return;
+            }
+
+            // CRITICAL: Manufacturing buildings must have empty m_AllowedStored so BuildingProperties
+            // does not attach WarehouseData and misclassify them as warehouses in ZoneSpawnSystem.
+            buildingProperties.m_AllowedStored = Array.Empty<ResourceInEditor>();
+
+            var targetMfgArray = zoneKind == ZoneKind.Light ? LightManufacturedResources : HeavyManufacturedResources;
+            var targetMfgSet = zoneKind == ZoneKind.Light ? LightManufacturedSet : HeavyManufacturedSet;
+
+            if (buildingProperties.m_AllowedManufactured != null && buildingProperties.m_AllowedManufactured.Length > 0)
+            {
+                buildingProperties.m_AllowedManufactured = buildingProperties.m_AllowedManufactured
+                    .Where(r => targetMfgSet.Contains(r))
+                    .ToArray();
+            }
+            else
+            {
+                buildingProperties.m_AllowedManufactured = targetMfgArray;
             }
         }
 
-        /// <summary>
-        /// Apply economic modifiers to building PREFABS using ECS components
-        /// MUST be called AFTER buildings are added to PrefabSystem with AddPrefab()
-        /// </summary>
-        private void ApplyEconomicModifiersToZone(List<BuildingPrefab> buildings, bool isLightIndustry)
-        {
-            int successCount = 0;
-            int failCount = 0;
-
-            foreach (var building in buildings)
-            {
-                try
-                {
-                    // Get the prefab entity for this building
-                    if (!_prefabSystem.TryGetEntity(building, out var prefabEntity))
-                    {
-                        Mod.log.Warn($"Could not get entity for building: {building.name}");
-                        failCount++;
-                        continue;
-                    }
-
-                    float productionMult = isLightIndustry ?
-                        EconomicConstants.LIGHT_PRODUCTION_MULTIPLIER :
-                        EconomicConstants.HEAVY_PRODUCTION_MULTIPLIER;
-                    float electricityMult = isLightIndustry ?
-                        EconomicConstants.LIGHT_ELECTRICITY_MULTIPLIER :
-                        EconomicConstants.HEAVY_ELECTRICITY_MULTIPLIER;
-                    float waterMult = isLightIndustry ?
-                        EconomicConstants.LIGHT_WATER_MULTIPLIER :
-                        EconomicConstants.HEAVY_WATER_MULTIPLIER;
-                    float garbageMult = isLightIndustry ?
-                        EconomicConstants.LIGHT_GARBAGE_MULTIPLIER :
-                        EconomicConstants.HEAVY_GARBAGE_MULTIPLIER;
-                    float upkeepMult = isLightIndustry ?
-                        EconomicConstants.LIGHT_UPKEEP_MULTIPLIER :
-                        EconomicConstants.HEAVY_UPKEEP_MULTIPLIER;
-
-                    // 1. Modify ServiceConsumption (ComponentBase - this works)
-                    var serviceConsumption = building.GetComponent<ServiceConsumption>();
-                    if (serviceConsumption != null)
-                    {
-                        serviceConsumption.m_ElectricityConsumption = (int)(serviceConsumption.m_ElectricityConsumption * electricityMult);
-                        serviceConsumption.m_WaterConsumption = (int)(serviceConsumption.m_WaterConsumption * waterMult);
-                        serviceConsumption.m_GarbageAccumulation = (int)(serviceConsumption.m_GarbageAccumulation * garbageMult);
-                        serviceConsumption.m_Upkeep = (int)(serviceConsumption.m_Upkeep * upkeepMult);
-                    }
-
-                    // 2. Modify WorkplaceData (ECS component on prefab entity)
-                    if (EntityManager.HasComponent<WorkplaceData>(prefabEntity))
-                    {
-                        var workplaceData = EntityManager.GetComponentData<WorkplaceData>(prefabEntity);
-
-                        if (isLightIndustry)
-                        {
-                            // Light Industry: Complex work (high education)
-                            workplaceData.m_Complexity = WorkplaceComplexity.Complex;
-                        }
-                        else
-                        {
-                            // Heavy Industry: Simple work (low education)
-                            workplaceData.m_Complexity = WorkplaceComplexity.Simple;
-                        }
-
-                        EntityManager.SetComponentData(prefabEntity, workplaceData);
-                    }
-
-                    // 3. Modify IndustrialProcessData (ECS component on prefab entity)
-                    if (EntityManager.HasComponent<IndustrialProcessData>(prefabEntity))
-                    {
-                        var industrialProcess = EntityManager.GetComponentData<IndustrialProcessData>(prefabEntity);
-
-                        // Scale output
-                        industrialProcess.m_Output.m_Amount = (int)(industrialProcess.m_Output.m_Amount * productionMult);
-
-                        // Scale inputs proportionally
-                        industrialProcess.m_Input1.m_Amount = (int)(industrialProcess.m_Input1.m_Amount * productionMult);
-                        industrialProcess.m_Input2.m_Amount = (int)(industrialProcess.m_Input2.m_Amount * productionMult);
-
-                        EntityManager.SetComponentData(prefabEntity, industrialProcess);
-                    }
-
-                    successCount++;
-
-                    // Log first 3 buildings to verify modifiers are working
-                    if (successCount <= 3)
-                    {
-                        LogBuildingStats(building, prefabEntity, isLightIndustry);
-                    }
-                }
-                catch (Exception ex)
-                {
-                    Mod.log.Error(ex, $"Failed to apply economic modifiers to {building.name}");
-                    failCount++;
-                }
-            }
-
-            Mod.log.Info($"Applied economic modifiers: {successCount} succeeded, {failCount} failed");
-        }
-
-        /// <summary>
-        /// Log building stats to verify economic modifiers are applied correctly
-        /// </summary>
-        private void LogBuildingStats(BuildingPrefab building, Entity prefabEntity, bool isLight)
-        {
-            Mod.log.Info($"=== VERIFY: {building.name} ({(isLight ? "Light" : "Heavy")}) ===");
-
-            // Check ServiceConsumption (ComponentBase)
-            var service = building.GetComponent<ServiceConsumption>();
-            if (service != null)
-            {
-                Mod.log.Info($"  Electricity: {service.m_ElectricityConsumption}");
-                Mod.log.Info($"  Water: {service.m_WaterConsumption}");
-                Mod.log.Info($"  Garbage: {service.m_GarbageAccumulation}");
-                Mod.log.Info($"  Upkeep: ${service.m_Upkeep}");
-            }
-
-            // Check ECS components on prefab entity
-            if (EntityManager.HasComponent<WorkplaceData>(prefabEntity))
-            {
-                var workplace = EntityManager.GetComponentData<WorkplaceData>(prefabEntity);
-                Mod.log.Info($"  Complexity: {workplace.m_Complexity}");
-            }
-
-            if (EntityManager.HasComponent<IndustrialProcessData>(prefabEntity))
-            {
-                var process = EntityManager.GetComponentData<IndustrialProcessData>(prefabEntity);
-                Mod.log.Info($"  Output Amount: {process.m_Output.m_Amount}");
-                Mod.log.Info($"  Input1 Amount: {process.m_Input1.m_Amount}");
-            }
-
-            // Check BuildingProperties (ComponentBase)
-            var buildingProps = building.GetComponent<BuildingProperties>();
-            if (buildingProps != null)
-            {
-                Mod.log.Info($"  Allowed Manufactured: {buildingProps.m_AllowedManufactured?.Length ?? 0} types");
-                Mod.log.Info($"  Allowed Stored: {buildingProps.m_AllowedStored?.Length ?? 0} types");
-            }
-        }
-
-        private int RemoveChimneysFromPrefabComponents(BuildingPrefab building)
+        private static int RemoveChimneysFromPrefabComponents(BuildingPrefab building)
         {
             int removedCount = 0;
-            var random = new System.Random(building.name.GetHashCode()); // Deterministic per building
+            var random = new System.Random(building.name.GetHashCode());
 
             try
             {
-                // Get all components from the building prefab
                 var componentsList = new List<ComponentBase>();
                 building.GetComponents(componentsList);
 
-                // Find and modify ObjectSubObjects components
                 foreach (var component in componentsList)
                 {
-                    if (component is ObjectSubObjects subObjectsComponent)
+                    if (component is ObjectSubObjects subObjectsComponent &&
+                        subObjectsComponent.m_SubObjects != null &&
+                        subObjectsComponent.m_SubObjects.Length > 0)
                     {
-                        var subObjects = subObjectsComponent.m_SubObjects;
-                        if (subObjects != null && subObjects.Length > 0)
+                        var filteredSubObjects = new List<ObjectSubObjectInfo>();
+
+                        foreach (var subObjInfo in subObjectsComponent.m_SubObjects)
                         {
-                            var filteredSubObjects = new List<ObjectSubObjectInfo>();
-
-                            foreach (var subObjInfo in subObjects)
+                            if (subObjInfo.m_Object == null)
                             {
-                                if (subObjInfo.m_Object != null)
+                                filteredSubObjects.Add(subObjInfo);
+                                continue;
+                            }
+
+                            string prefabName = subObjInfo.m_Object.name;
+                            bool shouldRemove = EffectNamesToRemove.Contains(prefabName);
+
+                            if (!shouldRemove)
+                            {
+                                string lowerName = prefabName.ToLowerInvariant();
+                                if (lowerName.Contains("chimney") ||
+                                    lowerName.Contains("smoke") ||
+                                    lowerName.Contains("steam") ||
+                                    lowerName.Contains("vapor") ||
+                                    lowerName.Contains("fire") ||
+                                    lowerName.Contains("warninglight"))
                                 {
-                                    string prefabName = subObjInfo.m_Object.name;
-                                    bool shouldRemove = false;
-
-                                    // EXACT MATCH CHECK for effects (always remove)
-                                    if (EffectNamesToRemove.Contains(prefabName))
-                                    {
-                                        shouldRemove = true;
-                                    }
-
-                                    // SUBSTRING CHECK for chimneys, smoke, fire, lights (always remove)
-                                    if (!shouldRemove)
-                                    {
-                                        string lowerName = prefabName.ToLower();
-
-                                        if (lowerName.Contains("chimney") ||
-                                            lowerName.Contains("smoke") ||
-                                            lowerName.Contains("steam") ||
-                                            lowerName.Contains("vapor") ||
-                                            lowerName.Contains("fire") ||
-                                            lowerName.Contains("warninglight"))
-                                        {
-                                            shouldRemove = true;
-                                        }
-                                    }
-
-                                    // PROBABILITY CHECK for decorations (sometimes remove)
-                                    if (!shouldRemove && ReducedProbabilityDecorations.Contains(prefabName))
-                                    {
-                                        // Roll dice - remove if random value exceeds probability threshold
-                                        if (random.NextDouble() > LIGHT_DECORATION_PROBABILITY)
-                                        {
-                                            shouldRemove = true;
-                                        }
-                                    }
-
-                                    if (shouldRemove)
-                                    {
-                                        removedCount++;
-                                    }
-                                    else
-                                    {
-                                        filteredSubObjects.Add(subObjInfo);
-                                    }
-                                }
-                                else
-                                {
-                                    filteredSubObjects.Add(subObjInfo);
+                                    shouldRemove = true;
                                 }
                             }
 
-                            // Update the component with filtered sub-objects
-                            if (filteredSubObjects.Count < subObjects.Length)
+                            if (!shouldRemove && ReducedProbabilityDecorations.Contains(prefabName))
                             {
-                                subObjectsComponent.m_SubObjects = filteredSubObjects.ToArray();
+                                if (random.NextDouble() > LIGHT_DECORATION_PROBABILITY)
+                                {
+                                    shouldRemove = true;
+                                }
                             }
+
+                            if (shouldRemove)
+                            {
+                                removedCount++;
+                            }
+                            else
+                            {
+                                filteredSubObjects.Add(subObjInfo);
+                            }
+                        }
+
+                        if (filteredSubObjects.Count < subObjectsComponent.m_SubObjects.Length)
+                        {
+                            subObjectsComponent.m_SubObjects = filteredSubObjects.ToArray();
                         }
                     }
                 }
@@ -999,48 +744,29 @@ namespace LightHeavyIndustry.Systems
             return removedCount;
         }
 
-        public bool IsLightIndustryZone(ZonePrefab zone)
-        {
-            return zone != null && zone.name == "LightIndustrialManufacturing";
-        }
-
-        public bool IsHeavyIndustryZone(ZonePrefab zone)
-        {
-            return zone != null && zone.name == "HeavyIndustrialManufacturing";
-        }
-
-        public bool IsWarehouseZone(ZonePrefab zone)
-        {
-            return zone != null && zone.name == "WarehouseIndustrial";
-        }
-
         private void RegisterZoneLabels()
         {
             try
             {
-                if (!_prefabSystem.TryGetEntity(_lightIndustryZone, out var lightEntity))
+                if (_lightIndustryZone == null || !_prefabSystem.TryGetEntity(_lightIndustryZone, out var lightEntity))
                 {
                     Mod.log.Warn("Could not get entity for Light Industry zone");
                     return;
                 }
 
-                if (!_prefabSystem.TryGetEntity(_heavyIndustryZone, out var heavyEntity))
+                if (_heavyIndustryZone == null || !_prefabSystem.TryGetEntity(_heavyIndustryZone, out var heavyEntity))
                 {
                     Mod.log.Warn("Could not get entity for Heavy Industry zone");
                     return;
                 }
 
                 Entity warehouseEntity = Entity.Null;
-                if (_warehouseZone != null)
+                if (_warehouseZone != null && !_prefabSystem.TryGetEntity(_warehouseZone, out warehouseEntity))
                 {
-                    if (!_prefabSystem.TryGetEntity(_warehouseZone, out warehouseEntity))
-                    {
-                        Mod.log.Warn("Could not get entity for Warehouse zone");
-                    }
+                    Mod.log.Warn("Could not get entity for Warehouse zone");
                 }
 
                 var localeSource = new ZoneLocalizationSource(lightEntity, heavyEntity, warehouseEntity);
-
                 foreach (var localeId in GameManager.instance.localizationManager.GetSupportedLocales())
                 {
                     GameManager.instance.localizationManager.AddSource(localeId, localeSource);
@@ -1054,42 +780,31 @@ namespace LightHeavyIndustry.Systems
             }
         }
 
-        /// <summary>
-        /// Populate the static lists in Settings that power the dropdown menus
-        /// </summary>
-        private void PopulateSettingsDropdowns(BuildingPrefab[] industrialBuildings)
+        private void PopulateSettingsDropdowns()
         {
             try
             {
-                Mod.log.Info($"PopulateSettingsDropdowns called with {industrialBuildings.Length} buildings");
-
-                // Clear existing lists (including placeholder)
                 Setting.AvailableLightBuildingNames.Clear();
                 Setting.AvailableHeavyBuildingNames.Clear();
                 Setting.AvailableWarehouseBuildingNames.Clear();
 
-                // Add all industrial building names to both lists (they're the same source buildings)
-                foreach (var building in industrialBuildings.OrderBy(b => b.name))
+                foreach (var building in _allDiscoveredSourceBuildings.OrderBy(b => b.name))
                 {
                     Setting.AvailableLightBuildingNames.Add(building.name);
                     Setting.AvailableHeavyBuildingNames.Add(building.name);
+
+                    if (IsWarehouseTypeBuilding(building))
+                    {
+                        Setting.AvailableWarehouseBuildingNames.Add(building.name);
+                    }
                 }
 
-                // Add warehouse building names separately
-                var warehouses = industrialBuildings.Where(b => IsWarehouseTypeBuilding(b)).ToArray();
-                foreach (var warehouse in warehouses.OrderBy(b => b.name))
+                if (!_settingsRegistered)
                 {
-                    Setting.AvailableWarehouseBuildingNames.Add(warehouse.name);
+                    Mod.Settings.RegisterInOptionsUI();
+                    _settingsRegistered = true;
+                    Mod.log.Info($"Settings UI registered ({Setting.AvailableLightBuildingNames.Count} total, {Setting.AvailableWarehouseBuildingNames.Count} warehouses)");
                 }
-
-                Mod.log.Info($"SUCCESS: Populated dropdown lists with {industrialBuildings.Length} building names");
-                Mod.log.Info($"AvailableLightBuildingNames.Count = {Setting.AvailableLightBuildingNames.Count}");
-                Mod.log.Info($"AvailableHeavyBuildingNames.Count = {Setting.AvailableHeavyBuildingNames.Count}");
-                Mod.log.Info($"AvailableWarehouseBuildingNames.Count = {Setting.AvailableWarehouseBuildingNames.Count}");
-
-                // NOW register the settings UI since the dropdowns are ready
-                Mod.Settings.RegisterInOptionsUI();
-                Mod.log.Info("Settings UI registered - dropdowns are now populated");
             }
             catch (Exception ex)
             {
@@ -1097,168 +812,12 @@ namespace LightHeavyIndustry.Systems
             }
         }
 
-
-        /// <summary>
-        /// Log ALL components on a building prefab
-        /// </summary>
-        private void LogAllComponents(BuildingPrefab building, string label)
-        {
-            Mod.log.Info($"{label} - ALL COMPONENTS:");
-
-            var components = new List<ComponentBase>();
-            building.GetComponents(components);
-
-            foreach (var component in components)
-            {
-                Mod.log.Info($"  - {component.GetType().Name}");
-            }
-
-            // Also check if there's a prefab entity and what ECS components it has
-            if (_prefabSystem.TryGetEntity(building, out var prefabEntity))
-            {
-                Mod.log.Info($"{label} - ECS COMPONENTS:");
-
-                // Log common industrial components
-                if (EntityManager.HasComponent<IndustrialProcessData>(prefabEntity))
-                {
-                    Mod.log.Info($"  - Has IndustrialProcessData");
-                    var processData = EntityManager.GetComponentData<IndustrialProcessData>(prefabEntity);
-                    Mod.log.Info($"    Output: {processData.m_Output.m_Resource} x{processData.m_Output.m_Amount}");
-                    Mod.log.Info($"    Input1: {processData.m_Input1.m_Resource} x{processData.m_Input1.m_Amount}");
-                    Mod.log.Info($"    Input2: {processData.m_Input2.m_Resource} x{processData.m_Input2.m_Amount}");
-                }
-                else
-                {
-                    Mod.log.Info($"  - NO IndustrialProcessData");
-                }
-
-                if (EntityManager.HasComponent<WorkplaceData>(prefabEntity))
-                {
-                    Mod.log.Info($"  - Has WorkplaceData");
-                    var workData = EntityManager.GetComponentData<WorkplaceData>(prefabEntity);
-                    Mod.log.Info($"    Complexity: {workData.m_Complexity}");
-                }
-                else
-                {
-                    Mod.log.Info($"  - NO WorkplaceData");
-                }
-
-                if (EntityManager.HasComponent<Game.Prefabs.SpawnableBuildingData>(prefabEntity))
-                {
-                    Mod.log.Info($"  - Has SpawnableBuildingData");
-                }
-
-                // Dump ALL ECS components
-                Mod.log.Info($"  - ALL ECS components on this prefab:");
-                var allTypes = EntityManager.GetComponentTypes(prefabEntity);
-                foreach (var type in allTypes)
-                {
-                    var typeName = type.GetManagedType()?.Name ?? type.ToString();
-                    Mod.log.Info($"    * {typeName}");
-                }
-                allTypes.Dispose();
-            }
-        }
-
-        /// <summary>
-        /// Log detailed BuildingProperties information
-        /// </summary>
-        private void LogBuildingPropertiesDetails(BuildingPrefab building, string label)
-        {
-            var props = building.GetComponent<BuildingProperties>();
-            if (props == null)
-            {
-                Mod.log.Info($"{label} - NO BuildingProperties component!");
-                return;
-            }
-
-            Mod.log.Info($"{label} - BuildingProperties Details:");
-            Mod.log.Info($"  m_AllowedManufactured: {props.m_AllowedManufactured?.Length ?? 0} types");
-            if (props.m_AllowedManufactured != null && props.m_AllowedManufactured.Length > 0)
-            {
-                foreach (var resource in props.m_AllowedManufactured)
-                    Mod.log.Info($"    - {resource}");
-            }
-
-            Mod.log.Info($"  m_AllowedStored: {props.m_AllowedStored?.Length ?? 0} types");
-            if (props.m_AllowedStored != null && props.m_AllowedStored.Length > 0)
-            {
-                foreach (var resource in props.m_AllowedStored)
-                    Mod.log.Info($"    - {resource}");
-            }
-
-            Mod.log.Info($"  m_AllowedSold: {props.m_AllowedSold?.Length ?? 0} types");
-            if (props.m_AllowedSold != null && props.m_AllowedSold.Length > 0)
-            {
-                foreach (var resource in props.m_AllowedSold)
-                    Mod.log.Info($"    - {resource}");
-            }
-
-            Mod.log.Info($"  m_AllowedInput: {props.m_AllowedInput?.Length ?? 0} types");
-            if (props.m_AllowedInput != null && props.m_AllowedInput.Length > 0)
-            {
-                foreach (var resource in props.m_AllowedInput)
-                    Mod.log.Info($"    - {resource}");
-            }
-
-            Mod.log.Info($"  m_ResidentialProperties: {props.m_ResidentialProperties}");
-
-            // Log any other properties that might exist
-            var propsType = props.GetType();
-            Mod.log.Info($"  BuildingProperties type: {propsType.Name}");
-            Mod.log.Info($"  All properties:");
-            foreach (var prop in propsType.GetProperties())
-            {
-                try
-                {
-                    var value = prop.GetValue(props);
-                    if (value != null && !prop.Name.StartsWith("m_Allowed"))
-                    {
-                        Mod.log.Info($"    {prop.Name}: {value}");
-                    }
-                }
-                catch { }
-            }
-        }
-
-
-        /// <summary>
-        /// Log a summary of economic differences between Light and Heavy Industry
-        /// </summary>
         private void LogEconomicSummary()
         {
             Mod.log.Info("=== Economic Configuration Summary ===");
-            Mod.log.Info("LIGHT INDUSTRY:");
-            Mod.log.Info($"  Production: {EconomicConstants.LIGHT_PRODUCTION_MULTIPLIER:P0} of vanilla");
-            Mod.log.Info($"  Electricity: {EconomicConstants.LIGHT_ELECTRICITY_MULTIPLIER:P0} of vanilla");
-            Mod.log.Info($"  Water: {EconomicConstants.LIGHT_WATER_MULTIPLIER:P0} of vanilla");
-            Mod.log.Info($"  Garbage: {EconomicConstants.LIGHT_GARBAGE_MULTIPLIER:P0} of vanilla");
-            Mod.log.Info($"  Upkeep: {EconomicConstants.LIGHT_UPKEEP_MULTIPLIER:P0} of vanilla");
-            Mod.log.Info($"  Education: Complex (needs educated workers)");
-            Mod.log.Info($"  Pollution: {PollutionConstants.LIGHT_INDUSTRY_AIR}/{PollutionConstants.LIGHT_INDUSTRY_GROUND}/{PollutionConstants.LIGHT_INDUSTRY_NOISE}");
-            Mod.log.Info($"  Products: Consumer goods only");
-
-            Mod.log.Info("HEAVY INDUSTRY:");
-            Mod.log.Info($"  Production: {EconomicConstants.HEAVY_PRODUCTION_MULTIPLIER:P0} of vanilla (15% BOOST!)");
-            Mod.log.Info($"  Electricity: {EconomicConstants.HEAVY_ELECTRICITY_MULTIPLIER:P0} of vanilla");
-            Mod.log.Info($"  Water: {EconomicConstants.HEAVY_WATER_MULTIPLIER:P0} of vanilla");
-            Mod.log.Info($"  Garbage: {EconomicConstants.HEAVY_GARBAGE_MULTIPLIER:P0} of vanilla");
-            Mod.log.Info($"  Upkeep: {EconomicConstants.HEAVY_UPKEEP_MULTIPLIER:P0} of vanilla");
-            Mod.log.Info($"  Education: Simple (accepts uneducated workers)");
-            Mod.log.Info($"  Pollution: 100/100/100 (vanilla heavy pollution)");
-            Mod.log.Info($"  Products: Industrial materials only");
-
-            if (Mod.Settings.EnableWarehouseZone)
-            {
-                Mod.log.Info("WAREHOUSE ZONE:");
-                Mod.log.Info($"  Enabled: YES");
-                Mod.log.Info($"  Products: ALL (light + heavy)");
-                Mod.log.Info($"  Pollution: Same as Light Industry");
-            }
-            else
-            {
-                Mod.log.Info("WAREHOUSE ZONE: Disabled (warehouses spawn in Light/Heavy zones)");
-            }
+            Mod.log.Info($"LIGHT: SpaceMult={EconomicConstants.LIGHT_PRODUCTION_MULTIPLIER:P0}, Elec={EconomicConstants.LIGHT_ELECTRICITY_MULTIPLIER:P0}, Water={EconomicConstants.LIGHT_WATER_MULTIPLIER:P0}, Garbage={EconomicConstants.LIGHT_GARBAGE_MULTIPLIER:P0}, Upkeep={EconomicConstants.LIGHT_UPKEEP_MULTIPLIER:P0}, Pollution={PollutionConstants.LIGHT_INDUSTRY_AIR}/{PollutionConstants.LIGHT_INDUSTRY_GROUND}/{PollutionConstants.LIGHT_INDUSTRY_NOISE}");
+            Mod.log.Info($"HEAVY: SpaceMult={EconomicConstants.HEAVY_PRODUCTION_MULTIPLIER:P0}, Elec={EconomicConstants.HEAVY_ELECTRICITY_MULTIPLIER:P0}, Water={EconomicConstants.HEAVY_WATER_MULTIPLIER:P0}, Garbage={EconomicConstants.HEAVY_GARBAGE_MULTIPLIER:P0}, Upkeep={EconomicConstants.HEAVY_UPKEEP_MULTIPLIER:P0}, Pollution=Vanilla");
+            Mod.log.Info($"WAREHOUSE ZONE: {(Mod.Settings.EnableWarehouseZone ? "Enabled" : "Disabled")}");
         }
     }
 }

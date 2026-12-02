@@ -471,6 +471,9 @@ namespace LightHeavyIndustry
 
         // ===== UNINSTALL SETTINGS =====
 
+        [SettingsUIHidden]
+        internal static bool PendingConvertToVanilla { get; set; }
+
         [SettingsUIButton]
         [SettingsUIConfirmation]
         [SettingsUISection(kUninstallSection, "SafeUninstall")]
@@ -480,6 +483,7 @@ namespace LightHeavyIndustry
             {
                 if (value)
                 {
+                    PendingConvertToVanilla = true;
                     Mod.log.Info("Convert to Vanilla button clicked - will run on next update");
                 }
             }

@@ -1,22 +1,26 @@
 ﻿using System;
-using System.Reflection;
+using System.Collections.Generic;
 using Game;
 using Game.Buildings;
+using Game.Common;
 using Game.Prefabs;
+using Game.Zones;
 using Unity.Collections;
 using Unity.Entities;
 
 namespace LightHeavyIndustry.Systems
 {
     /// <summary>
-    /// Converts all Light/Heavy Industry buildings back to vanilla Industrial
-    /// Use this before uninstalling the mod to prevent buildings from disappearing
+    /// Converts all Light, Heavy, and Warehouse Industry buildings and zoned cells back to vanilla Industrial.
+    /// Use this before uninstalling the mod to prevent buildings from disappearing or lots becoming condemned.
     /// </summary>
     public partial class ZoneConversionSystem : GameSystemBase
     {
         private PrefabSystem _prefabSystem;
         private EntityQuery _allBuildingsQuery;
-        private ZonePrefab _vanillaIndustrialZone;
+        private EntityQuery _zoneQuery;
+        private EntityQuery _spawnableBuildingQuery;
+        private EntityQuery _zoneBlocksQuery;
 
         protected override void OnCreate()
         {
@@ -26,11 +30,42 @@ namespace LightHeavyIndustry.Systems
 
             _allBuildingsQuery = GetEntityQuery(new EntityQueryDesc
             {
-                All = new ComponentType[]
+                All = new[]
                 {
                     ComponentType.ReadOnly<Building>(),
                     ComponentType.ReadOnly<PrefabRef>()
-                }
+                },
+                None = new[] { ComponentType.ReadOnly<Deleted>() }
+            });
+
+            _zoneQuery = GetEntityQuery(new EntityQueryDesc
+            {
+                All = new[]
+                {
+                    ComponentType.ReadOnly<PrefabData>(),
+                    ComponentType.ReadOnly<ZoneData>()
+                },
+                None = new[] { ComponentType.ReadOnly<Deleted>() }
+            });
+
+            _spawnableBuildingQuery = GetEntityQuery(new EntityQueryDesc
+            {
+                All = new[]
+                {
+                    ComponentType.ReadOnly<PrefabData>(),
+                    ComponentType.ReadOnly<SpawnableBuildingData>()
+                },
+                None = new[] { ComponentType.ReadOnly<Deleted>() }
+            });
+
+            _zoneBlocksQuery = GetEntityQuery(new EntityQueryDesc
+            {
+                All = new[]
+                {
+                    ComponentType.ReadOnly<Block>(),
+                    ComponentType.ReadWrite<Cell>()
+                },
+                None = new[] { ComponentType.ReadOnly<Deleted>() }
             });
 
             Mod.log.Info("ZoneConversionSystem created");
@@ -38,31 +73,27 @@ namespace LightHeavyIndustry.Systems
 
         protected override void OnUpdate()
         {
-            // Only run when manually triggered from settings
-            if (!Mod.Settings.ConvertToVanillaZones)
+            if (!Setting.PendingConvertToVanilla)
                 return;
 
-            // Reset the flag immediately
-            Mod.Settings.ConvertToVanillaZones = false;
+            Setting.PendingConvertToVanilla = false;
 
             try
             {
                 Mod.log.Info("=== Converting All Industry Back to Vanilla ===");
 
-                // Find vanilla Industrial Manufacturing zone
-                FindVanillaZone();
-
-                if (_vanillaIndustrialZone == null)
+                if (!TryResolveZones(out var vanillaZone, out var vanillaZoneType, out var customZoneTypes))
                 {
                     Mod.log.Error("Cannot find vanilla Industrial Manufacturing zone!");
                     return;
                 }
 
-                // Convert all Light/Heavy buildings
-                int converted = ConvertAllBuildings();
+                var vanillaBuildingEntities = BuildVanillaBuildingLookup(vanillaZone);
+                int convertedBuildings = ConvertAllBuildings(vanillaBuildingEntities);
+                int convertedBlocks = ConvertAllZonedCells(vanillaZoneType, customZoneTypes);
 
-                Mod.log.Info($"=== Conversion Complete: {converted} buildings converted ===");
-                Mod.log.Info("You can now safely uninstall the mod.");
+                Mod.log.Info($"=== Conversion Complete: {convertedBuildings} buildings and {convertedBlocks} zone blocks converted ===");
+                Mod.log.Info("Save your city, then you can safely uninstall the mod.");
             }
             catch (Exception ex)
             {
@@ -70,132 +101,143 @@ namespace LightHeavyIndustry.Systems
             }
         }
 
-        private void FindVanillaZone()
+        private bool TryResolveZones(out ZonePrefab vanillaZone, out ZoneType vanillaZoneType, out HashSet<ushort> customZoneIndices)
         {
-            // Access m_Prefabs list
-            var prefabsField = typeof(PrefabSystem).GetField("m_Prefabs",
-                BindingFlags.NonPublic | BindingFlags.Instance);
+            vanillaZone = null;
+            vanillaZoneType = default;
+            customZoneIndices = new HashSet<ushort>();
 
-            if (prefabsField == null)
+            using var zoneEntities = _zoneQuery.ToEntityArray(Allocator.Temp);
+            foreach (var entity in zoneEntities)
             {
-                Mod.log.Error("Could not access m_Prefabs field");
-                return;
-            }
+                if (!_prefabSystem.TryGetPrefab<ZonePrefab>(entity, out var zone))
+                    continue;
 
-            var allPrefabs = prefabsField.GetValue(_prefabSystem) as System.Collections.Generic.List<PrefabBase>;
-
-            if (allPrefabs == null)
-            {
-                Mod.log.Error("m_Prefabs is null");
-                return;
-            }
-
-            // Find vanilla Industrial Manufacturing zone
-            foreach (var prefab in allPrefabs)
-            {
-                if (prefab is ZonePrefab zone && zone.name == "Industrial Manufacturing")
+                var zoneData = EntityManager.GetComponentData<ZoneData>(entity);
+                if (zone.name == "Industrial Manufacturing")
                 {
-                    _vanillaIndustrialZone = zone;
-                    Mod.log.Info($"Found vanilla zone: {zone.name}");
-                    break;
+                    vanillaZone = zone;
+                    vanillaZoneType = zoneData.m_ZoneType;
+                }
+                else if (zone.name == LightHeavyIndustryZoningSystem.LightZoneName ||
+                         zone.name == LightHeavyIndustryZoningSystem.HeavyZoneName ||
+                         zone.name == LightHeavyIndustryZoningSystem.WarehouseZoneName)
+                {
+                    customZoneIndices.Add(zoneData.m_ZoneType.m_Index);
                 }
             }
+
+            return vanillaZone != null;
         }
 
-        private int ConvertAllBuildings()
+        private Dictionary<string, Entity> BuildVanillaBuildingLookup(ZonePrefab vanillaZone)
         {
-            var buildings = _allBuildingsQuery.ToEntityArray(Allocator.Temp);
+            var lookup = new Dictionary<string, Entity>(StringComparer.Ordinal);
+            using var prefabEntities = _spawnableBuildingQuery.ToEntityArray(Allocator.Temp);
+
+            foreach (var entity in prefabEntities)
+            {
+                if (!_prefabSystem.TryGetPrefab<BuildingPrefab>(entity, out var building))
+                    continue;
+
+                if (building.TryGet<SpawnableBuilding>(out var spawnable) && spawnable.m_ZoneType == vanillaZone)
+                {
+                    lookup[building.name] = entity;
+                }
+            }
+
+            return lookup;
+        }
+
+        private int ConvertAllBuildings(Dictionary<string, Entity> vanillaBuildingEntities)
+        {
+            using var buildings = _allBuildingsQuery.ToEntityArray(Allocator.Temp);
             int convertedCount = 0;
 
             Mod.log.Info($"Scanning {buildings.Length} buildings...");
 
             foreach (var buildingEntity in buildings)
             {
-                if (!EntityManager.HasComponent<PrefabRef>(buildingEntity))
+                var prefabRef = EntityManager.GetComponentData<PrefabRef>(buildingEntity);
+                if (!_prefabSystem.TryGetPrefab<BuildingPrefab>(prefabRef.m_Prefab, out var buildingPrefab))
                     continue;
 
-                var prefabRef = EntityManager.GetComponentData<PrefabRef>(buildingEntity);
+                string vanillaName = StripCustomPrefix(buildingPrefab.name);
+                if (vanillaName == null)
+                    continue;
 
-                try
+                if (vanillaBuildingEntities.TryGetValue(vanillaName, out var vanillaPrefabEntity))
                 {
-                    var getPrefabMethod = _prefabSystem.GetType().GetMethod(
-                        "GetPrefab",
-                        BindingFlags.Instance | BindingFlags.Public,
-                        null,
-                        new Type[] { typeof(Entity) },
-                        null
-                    );
-
-                    if (getPrefabMethod == null) continue;
-
-                    var genericMethod = getPrefabMethod.MakeGenericMethod(typeof(BuildingPrefab));
-                    var buildingPrefab = genericMethod.Invoke(_prefabSystem, new object[] { prefabRef.m_Prefab }) as BuildingPrefab;
-
-                    if (buildingPrefab == null) continue;
-
-                    // Check if this is one of our custom zone buildings
-                    if (buildingPrefab.name.StartsWith("LightIndustrial_") ||
-                        buildingPrefab.name.StartsWith("HeavyIndustrial_"))
+                    prefabRef.m_Prefab = vanillaPrefabEntity;
+                    EntityManager.SetComponentData(buildingEntity, prefabRef);
+                    if (!EntityManager.HasComponent<Updated>(buildingEntity))
                     {
-                        // Find the vanilla equivalent
-                        string vanillaName = buildingPrefab.name
-                            .Replace("LightIndustrial_", "")
-                            .Replace("HeavyIndustrial_", "");
+                        EntityManager.AddComponent<Updated>(buildingEntity);
+                    }
 
-                        var vanillaBuilding = FindVanillaBuildingPrefab(vanillaName);
-
-                        if (vanillaBuilding != null)
-                        {
-                            // Get the vanilla building's prefab entity
-                            if (_prefabSystem.TryGetEntity(vanillaBuilding, out var vanillaPrefabEntity))
-                            {
-                                // Update the building's prefab reference
-                                prefabRef.m_Prefab = vanillaPrefabEntity;
-                                EntityManager.SetComponentData(buildingEntity, prefabRef);
-
-                                convertedCount++;
-
-                                if (convertedCount <= 10) // Log first 10
-                                {
-                                    Mod.log.Info($"  Converted: {buildingPrefab.name} → {vanillaName}");
-                                }
-                            }
-                        }
-                        else
-                        {
-                            Mod.log.Warn($"Could not find vanilla building: {vanillaName}");
-                        }
+                    convertedCount++;
+                    if (convertedCount <= 10)
+                    {
+                        Mod.log.Info($"  Converted building: {buildingPrefab.name} -> {vanillaName}");
                     }
                 }
-                catch (Exception ex)
+                else
                 {
-                    Mod.log.Warn($"Error converting building {buildingEntity.Index}: {ex.Message}");
+                    Mod.log.Warn($"Could not find vanilla building: {vanillaName}");
                 }
             }
 
-            buildings.Dispose();
             return convertedCount;
         }
 
-        private BuildingPrefab FindVanillaBuildingPrefab(string name)
+        private int ConvertAllZonedCells(ZoneType vanillaZoneType, HashSet<ushort> customZoneIndices)
         {
-            var prefabsField = typeof(PrefabSystem).GetField("m_Prefabs",
-                BindingFlags.NonPublic | BindingFlags.Instance);
+            if (customZoneIndices.Count == 0)
+                return 0;
 
-            if (prefabsField == null) return null;
+            using var blocks = _zoneBlocksQuery.ToEntityArray(Allocator.Temp);
+            int modifiedBlocks = 0;
+            int convertedCells = 0;
 
-            var allPrefabs = prefabsField.GetValue(_prefabSystem) as System.Collections.Generic.List<PrefabBase>;
-
-            if (allPrefabs == null) return null;
-
-            foreach (var prefab in allPrefabs)
+            foreach (var blockEntity in blocks)
             {
-                if (prefab is BuildingPrefab building && building.name == name)
+                var cells = EntityManager.GetBuffer<Cell>(blockEntity);
+                bool blockModified = false;
+
+                for (int i = 0; i < cells.Length; i++)
                 {
-                    return building;
+                    var cell = cells[i];
+                    if (customZoneIndices.Contains(cell.m_Zone.m_Index))
+                    {
+                        cell.m_Zone = vanillaZoneType;
+                        cells[i] = cell;
+                        blockModified = true;
+                        convertedCells++;
+                    }
+                }
+
+                if (blockModified)
+                {
+                    modifiedBlocks++;
+                    if (!EntityManager.HasComponent<Updated>(blockEntity))
+                    {
+                        EntityManager.AddComponent<Updated>(blockEntity);
+                    }
                 }
             }
 
+            Mod.log.Info($"Converted {convertedCells} zoned cells across {modifiedBlocks} zone blocks to vanilla Industrial Manufacturing");
+            return modifiedBlocks;
+        }
+
+        private static string StripCustomPrefix(string name)
+        {
+            if (name.StartsWith(LightHeavyIndustryZoningSystem.LightBuildingPrefix, StringComparison.Ordinal))
+                return name.Substring(LightHeavyIndustryZoningSystem.LightBuildingPrefix.Length);
+            if (name.StartsWith(LightHeavyIndustryZoningSystem.HeavyBuildingPrefix, StringComparison.Ordinal))
+                return name.Substring(LightHeavyIndustryZoningSystem.HeavyBuildingPrefix.Length);
+            if (name.StartsWith(LightHeavyIndustryZoningSystem.WarehouseBuildingPrefix, StringComparison.Ordinal))
+                return name.Substring(LightHeavyIndustryZoningSystem.WarehouseBuildingPrefix.Length);
             return null;
         }
     }
